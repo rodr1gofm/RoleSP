@@ -6,7 +6,7 @@ const cors = require('cors');
 const rateLimit = require('express-rate-limit');
 const { Pool, types } = require('pg');
 types.setTypeParser(20, v => parseInt(v, 10)); // ids bigint chegam como número, não texto
-const { CATEGORIAS, validarLugar, validarRole } = require('./lib/validar');
+const { CATEGORIAS, DESTAQUES, validarLugar, validarRole } = require('./lib/validar');
 const { quandoRecorrente, quandoUnico } = require('./lib/quando');
 const { prepararImportacao, gravarImportacao } = require('./lib/importar');
 
@@ -27,9 +27,13 @@ app.use((req, res, next) => (req.path === '/api/admin/importar' ? next() : jsonP
 app.use('/api', rateLimit({ windowMs: 15 * 60 * 1000, limit: 600, standardHeaders: true, legacyHeaders: false }));
 
 /* ---------- utilidades ---------- */
+// Destaque que vale agora: "em_alta" com prazo vencido (no dia de SP) deixa de aparecer sozinho.
+const DESTAQUE_VIGENTE = `(CASE WHEN r.destaque = 'em_alta' AND r.destaque_ate IS NOT NULL
+  AND r.destaque_ate < (now() AT TIME ZONE 'America/Sao_Paulo')::date THEN NULL ELSE r.destaque END)`;
 const SQL_BASE = `
   SELECT r.id, r.titulo, r.descricao, r.categoria, r.tags, r.preco_centavos, r.tipo, r.agenda, r.inicio, r.fim,
-         r.status, r.fonte_url, r.verificado_em,
+         r.status, r.fonte_url, r.verificado_em, r.destaque, to_char(r.destaque_ate, 'YYYY-MM-DD') AS destaque_ate,
+         ${DESTAQUE_VIGENTE} AS destaque_vigente,
          l.id AS lugar_id, l.nome AS lugar_nome, l.endereco, l.bairro, l.lat, l.lng, l.metro, l.tags AS lugar_tags, l.ativo AS lugar_ativo
   FROM roles r JOIN lugares l ON l.id = r.lugar_id`;
 
@@ -39,8 +43,9 @@ const paraApi = (r, admin = false) => ({
   tipo: r.tipo, agenda: r.agenda, inicio: r.inicio, fim: r.fim,
   quando: r.tipo === 'recorrente' ? quandoRecorrente(r.agenda) : quandoUnico(r.inicio, r.fim),
   fonte_url: r.fonte_url, verificado_em: r.verificado_em, // fonte_url é público: alimenta o botão "Mais informações"
+  destaque: admin ? r.destaque : r.destaque_vigente, // público vê só o destaque válido hoje
   lugar: { id: r.lugar_id, nome: r.lugar_nome, endereco: r.endereco, bairro: r.bairro, lat: Number(r.lat), lng: Number(r.lng), metro: r.metro, tags: r.lugar_tags },
-  ...(admin ? { status: r.status, lugar_ativo: r.lugar_ativo } : {}),
+  ...(admin ? { status: r.status, lugar_ativo: r.lugar_ativo, destaque_ate: r.destaque_ate, destaque_vigente: r.destaque_vigente } : {}),
 });
 
 const DIAS = { dom: 0, seg: 1, ter: 2, qua: 3, qui: 4, sex: 5, sab: 6 };
@@ -77,13 +82,21 @@ app.get('/api/meta', wrap(async (req, res) => {
     WHERE r.status='publicado' AND l.ativo ORDER BY 1`);
   const t = await pool.query(`SELECT DISTINCT unnest(r.tags) AS tag FROM roles r JOIN lugares l ON l.id=r.lugar_id
     WHERE r.status='publicado' AND l.ativo ORDER BY 1`);
-  res.json({ categorias: CATEGORIAS, bairros: q.rows.map(r => r.bairro), tags: t.rows.map(r => r.tag) });
+  // Quantos rolês publicados há por categoria e por destaque (ajuda a curadoria a ver o que falta e o site a mostrar contagens).
+  const c = await pool.query(`SELECT r.categoria, count(*)::int AS n FROM roles r JOIN lugares l ON l.id=r.lugar_id
+    WHERE r.status='publicado' AND l.ativo AND (r.tipo='recorrente' OR COALESCE(r.fim, r.inicio + interval '6 hours') >= now()) GROUP BY 1`);
+  const d = await pool.query(`SELECT ${DESTAQUE_VIGENTE} AS destaque, count(*)::int AS n FROM roles r JOIN lugares l ON l.id=r.lugar_id
+    WHERE r.status='publicado' AND l.ativo AND ${DESTAQUE_VIGENTE} IS NOT NULL GROUP BY 1`);
+  res.json({ categorias: CATEGORIAS, bairros: q.rows.map(r => r.bairro), tags: t.rows.map(r => r.tag),
+    por_categoria: Object.fromEntries(c.rows.map(r => [r.categoria, r.n])),
+    por_destaque: Object.fromEntries(d.rows.map(r => [r.destaque, r.n])) });
 }));
 
 // Filtros: categoria=a,b (qualquer uma) | tag=x,y (todas) | preco_max=30 (reais) | gratuito=1 | bairro=Luz
-//          dia=hoje|amanha|dom..sab | periodo=madrugada|manha|tarde|noite | q=texto | limit
+//          dia=hoje|amanha|dom..sab | periodo=madrugada|manha|tarde|noite | destaque=em_alta,classico | q=texto | limit
+// Ordem: destaques primeiro (em alta, depois clássicos), depois preço e título.
 app.get('/api/roles', wrap(async (req, res) => {
-  const { categoria, tag, preco_max, gratuito, bairro, dia, periodo, q } = req.query;
+  const { categoria, tag, preco_max, gratuito, bairro, dia, periodo, destaque, q } = req.query;
   const where = [`r.status = 'publicado'`, 'l.ativo',
     `(r.tipo = 'recorrente' OR COALESCE(r.fim, r.inicio + interval '6 hours') >= now())`]; // únicos expiram sozinhos
   const p = [];
@@ -94,6 +107,9 @@ app.get('/api/roles', wrap(async (req, res) => {
   if (cats.length) add('r.categoria = ANY(?)', cats);
   const tags = lista(tag).map(t => t.replace(/^#/, '').toLowerCase());
   if (tags.length) add('r.tags @> ?', tags);
+  const dest = lista(destaque);
+  if (dest.some(x => !DESTAQUES.includes(x))) return bad(res, 'destaque inválido (em_alta, classico)');
+  if (dest.length) add(`${DESTAQUE_VIGENTE} = ANY(?)`, dest);
   if (gratuito === '1' || gratuito === 'true') where.push('r.preco_centavos = 0');
   else if (preco_max !== undefined) {
     const n = Number(String(preco_max).replace(',', '.'));
@@ -114,7 +130,7 @@ app.get('/api/roles', wrap(async (req, res) => {
   if (periodo && !(periodo in PERIODOS)) return bad(res, 'periodo inválido (madrugada, manha, tarde, noite)');
 
   const limit = Math.min(Math.max(parseInt(req.query.limit) || 200, 1), 500);
-  const { rows } = await pool.query(`${SQL_BASE} WHERE ${where.join(' AND ')} ORDER BY r.preco_centavos, r.titulo LIMIT 1000`, p);
+  const { rows } = await pool.query(`${SQL_BASE} WHERE ${where.join(' AND ')} ORDER BY CASE ${DESTAQUE_VIGENTE} WHEN 'em_alta' THEN 0 WHEN 'classico' THEN 1 ELSE 2 END, r.preco_centavos, r.titulo LIMIT 1000`, p);
   // dia e período são filtrados aqui porque dependem da agenda (JSON) e do fuso de São Paulo. Com 60 a 100 rolês isso é instantâneo.
   const out = rows.filter(r => {
     if (dow == null && !periodo) return true;
@@ -183,19 +199,19 @@ app.delete('/api/admin/lugares/:id', wrap(async (req, res) => {
   }
 }));
 
-const COLS = 'lugar_id, titulo, descricao, categoria, tags, preco_centavos, tipo, agenda, inicio, fim, status, fonte_url, verificado_em';
-const vals = v => [v.lugar_id, v.titulo, v.descricao, v.categoria, v.tags, v.preco_centavos, v.tipo, v.agenda && JSON.stringify(v.agenda), v.inicio, v.fim, v.status, v.fonte_url, v.verificado_em];
+const COLS = 'lugar_id, titulo, descricao, categoria, tags, preco_centavos, tipo, agenda, inicio, fim, status, fonte_url, verificado_em, destaque, destaque_ate';
+const vals = v => [v.lugar_id, v.titulo, v.descricao, v.categoria, v.tags, v.preco_centavos, v.tipo, v.agenda && JSON.stringify(v.agenda), v.inicio, v.fim, v.status, v.fonte_url, v.verificado_em, v.destaque, v.destaque_ate];
 app.post('/api/admin/roles', wrap(async (req, res) => {
   const { v, erros } = validarRole(req.body); if (erros.length) return res.status(400).json({ erros });
   const { rows } = await pool.query(
-    `INSERT INTO roles (${COLS}, criado_por) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10,$11,$12,$13,'painel') RETURNING id`, vals(v));
+    `INSERT INTO roles (${COLS}, criado_por) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10,$11,$12,$13,$14,$15,'painel') RETURNING id`, vals(v));
   res.status(201).json({ id: rows[0].id });
 }));
 app.put('/api/admin/roles/:id', wrap(async (req, res) => {
   const id = idDe(req); if (!id) return bad(res, 'id inválido');
   const { v, erros } = validarRole(req.body); if (erros.length) return res.status(400).json({ erros });
   const { rowCount } = await pool.query(
-    `UPDATE roles SET lugar_id=$1, titulo=$2, descricao=$3, categoria=$4, tags=$5, preco_centavos=$6, tipo=$7, agenda=$8::jsonb, inicio=$9, fim=$10, status=$11, fonte_url=$12, verificado_em=$13 WHERE id=$14`,
+    `UPDATE roles SET lugar_id=$1, titulo=$2, descricao=$3, categoria=$4, tags=$5, preco_centavos=$6, tipo=$7, agenda=$8::jsonb, inicio=$9, fim=$10, status=$11, fonte_url=$12, verificado_em=$13, destaque=$14, destaque_ate=$15 WHERE id=$16`,
     [...vals(v), id]);
   rowCount ? res.json({ id }) : res.status(404).json({ erro: 'rolê não encontrado' });
 }));
@@ -205,6 +221,20 @@ app.patch('/api/admin/roles/:id/status', wrap(async (req, res) => {
   if (!['rascunho', 'publicado', 'arquivado'].includes(s)) return bad(res, 'status inválido');
   const { rowCount } = await pool.query('UPDATE roles SET status=$1 WHERE id=$2', [s, id]);
   rowCount ? res.json({ id, status: s }) : res.status(404).json({ erro: 'rolê não encontrado' });
+}));
+// Troca só o destaque, sem reenviar o rolê inteiro. Corpo: { destaque: "em_alta" | "classico" | null, destaque_ate: "AAAA-MM-DD" | null }
+app.patch('/api/admin/roles/:id/destaque', wrap(async (req, res) => {
+  const id = idDe(req); if (!id) return bad(res, 'id inválido');
+  const b = req.body || {};
+  const d = b.destaque === undefined || b.destaque === null || b.destaque === '' ? null : b.destaque;
+  if (d !== null && !DESTAQUES.includes(d)) return bad(res, 'destaque inválido (em_alta, classico ou vazio)');
+  let ate = null;
+  if (d === 'em_alta' && b.destaque_ate) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(b.destaque_ate) || isNaN(Date.parse(b.destaque_ate))) return bad(res, 'destaque_ate deve ser AAAA-MM-DD');
+    ate = b.destaque_ate;
+  }
+  const { rowCount } = await pool.query('UPDATE roles SET destaque=$1, destaque_ate=$2 WHERE id=$3', [d, ate, id]);
+  rowCount ? res.json({ id, destaque: d, destaque_ate: ate }) : res.status(404).json({ erro: 'rolê não encontrado' });
 }));
 // Exclusão definitiva dos rolês selecionados (diferente de arquivar, não tem volta). Corpo: { ids: [1, 2, 3] }
 app.post('/api/admin/roles/excluir', wrap(async (req, res) => {
@@ -238,7 +268,7 @@ app.post('/api/admin/importar', express.json({ limit: '300kb' }), wrap(async (re
     if (p.erros.length > 40) erros.push(`... e mais ${p.erros.length - 40} erro(s)`);
     return res.status(400).json({ erros });
   }
-  const r = await gravarImportacao(pool, p.itens, { publicar: publicar === true, simular: simular === true });
+  const r = await gravarImportacao(pool, p.itens, { publicar: publicar === true, simular: simular === true, comDestaque: p.comDestaque });
   res.json({ simulado: simular === true, linhas: p.itens.length, ...r });
 }));
 
